@@ -142,12 +142,14 @@ def global_to_crop_coords(J, xywh, scale):
         })
     return J_crop
 
-def move_shapes(shapes, state):
+def move_shapes(shapes, xywh):
     out = []
     shape = deepcopy(shapes)
+    x,y,w,h =xywh
+    scale = 1024/max(w,h)
     for sp in shape:
         # 先 shift，再 scale
-        new_sp = sp.shift_xy(-state['x'], -state['y']).scale(state['scale'])
+        new_sp = sp.shift_xy(-x, -y).scale(scale)
         out.append(new_sp.to_dict())
     return out
 
@@ -166,11 +168,12 @@ def labelme_to_internal(json_path):
         })
     return J
 
-def global_shapes_to_cropped(shapes, state):
+def global_shapes_to_cropped(shapes, xywh):
     out = []
-    sx = state["x"]
-    sy = state["y"]
-    scale = state["scale"]
+    x,y,w,h = xywh
+    sx = x
+    sy = y
+    scale = 1024/max(w,h)
 
     for sp in shapes:
         pts = sp['points']
@@ -222,38 +225,90 @@ def draw_gt_and_pred_on_image(img, gt_shapes, pred_shapes,
 
     return out
 
+def calc_xywh(points):
+    if points is None or len(points) == 0:
+        return None
+    x_coords = [p[0] for p in points]
+    y_coords = [p[1] for p in points]
+    
+    min_x = min(x_coords)
+    max_x = max(x_coords)
+    min_y = min(y_coords)
+    max_y = max(y_coords)
+    
+    width = max_x - min_x
+    height = max_y - min_y
+    
+    return [min_x, min_y, width, height]
+
 def test_model(
     img_src,
     json_src,
-    xywh,
-    lables,
     thresh_hold=0.5,
     score=0.5,
     model_path="/home/xuanyu/palgo/SAM3",
-    ann_idx=0,
+    ann_idx=None,
     sample_n=None,
+    random_seed=42,
 ):
 
+    # 设置随机种子，确保 ann_idx 和 sample_n 的随机选择可复现
+    if random_seed is not None:
+        random.seed(random_seed)
+    
     J=json_load(json_src)
 
     ann = AnnBase.from_json(J)
-    shapes = ann[ann_idx].shapes
-    if sample_n is not None:
+    xywh=[]
+    if ann_idx is None:
+        ann_length = len(ann)
+        if ann_length == 0:
+            print(f"警告: JSON 中没有存储 shapes (ann_length={ann_length})")
+            return
+        elif ann_length == 1:
+            # 长度为1时，直接取第一个
+            ann_idx = 0
+            shapes = ann[ann_idx].shapes
+        else:
+            # 长度大于1时，随机选择直到找到非空的 shapes
+            tried_indices = set()
+            while len(tried_indices) < ann_length:
+                ann_idx = random.randint(0, ann_length - 1)
+                if ann_idx in tried_indices:
+                    continue
+                tried_indices.add(ann_idx)
+                shapes = ann[ann_idx].shapes
+                if len(shapes) > 0:
+                    break
+            else:
+                ann_idx = 0
+                shapes = ann[ann_idx].shapes
+    else:
+        # 使用传入的 ann_idx
+        shapes = ann[ann_idx].shapes
+    
+
+    parents = next(iter(ann[ann_idx].parents.values()))[0]
+    if parents.shapeType == 'polygon':
+        xywh = calc_xywh(parents.points)
+    elif parents.shapeType == 'rectangle':
+        xywh = parents.xywh
+        
+    if sample_n is not None and len(shapes) > 0:
+        sample_n = min(sample_n, len(shapes))  # 确保不超过 shapes 数量
         shapes = random.sample(shapes, sample_n)
     with ModelLoaderKept.load(model_path) as model:
         rect_img = model.get_inp_img(img_src,xywh) #这个只是为了可视化，没用
         
         model.set_confidence_threshold(thresh_hold) #这个默认是0.5, 这个0.5跟下面那个0.5不一样。  一个是推理之前筛选，一个是推理之后再筛选
         
-        # 计算图像特征
-        state = model.get_feature(img_src,xywh)
-        J_crop = move_shapes(shapes, state) #没用，只是为了可视化
+        J_crop = move_shapes(shapes, xywh) #没用，只是为了可视化
 
         start = time.perf_counter()
-        res = model.from_shape_get_all_shape(shapes, state, lables, score) #到这里就结束了
+        res = model.get_sim_shapes(img_src,xywh,shapes,score)
         end = time.perf_counter()
         print('用时： %s' %(end-start))
-        check = global_shapes_to_cropped(res, state) #这一步不需要,只是为了可视化
+        check = global_shapes_to_cropped(res, xywh) #这一步不需要,只是为了可视化
         combined = draw_gt_and_pred_on_image(rect_img, 
                                         gt_shapes=J_crop, 
                                         pred_shapes=check)
@@ -264,13 +319,11 @@ def test_model(
 
 
 if __name__ == '__main__':
-    json_src = "/tmp/local/ai/2025-12-15/693faf77e4b0454d285eb1d9/67ee23c16dde6ff1d3cb8fec.json"
+    json_src = "/tmp/local/ai/2025-12-15/693faf77e4b0454d285eb1d9/66f079433f12e58f58066ba5.json"
     J = json_load(json_src)
-    img_src = J.get('imagePath')
-    xywh = next(iter(J["data"][0]["parents"].values()))[0]["bbx"] #这里的第一个0跟ann_idx应该一致
-    # xywh = [200,200,1024,1024]
-    lables = ['67f49c3c6dde6ff1fbb02ba5'] #label如果没有label会报错，所以推理的时候一定要有label进去
-    
+    img_src = J.get('imagePath') 
+    # xywh = next(iter(J["data"][0]["parents"].values()))[0]["bbx"] #这里的第一个0跟ann_idx应该一致
+    # xywh=[100,100,1024,1024]
     # 如果需要指定 ann 索引或采样数量，传 ann_idx / sample_n；未指定则默认 ann[0]、全部 shape
-    res = test_model(img_src, json_src, xywh, lables, 0.5, 0.5, ann_idx=0, sample_n=6)
+    res = test_model(img_src, json_src, 0.5, 0.5, sample_n=6)
 

@@ -140,9 +140,6 @@ class Forward_SAM3(ModelBase):
             img = mpimg.read_rect((x, y, x + w, y + h), scale=scale)   
         gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
         state = self.processor.set_image(gray)
-        state['x'] = x
-        state['y'] = y
-        state['scale'] = scale
         return state
     
     def predict_bbx(self, state, box_input_xywh):
@@ -174,8 +171,6 @@ class Forward_SAM3(ModelBase):
         '''
             根据已有的shape推出所有shape
         '''
-        import matplotlib.pyplot as plt
-
         if len(inp_shapes) == 0:
             return []
         inp_shapes = [sp.shift_xy(-state['x'], -state['y']).scale(state['scale'])  for sp in inp_shapes]
@@ -268,3 +263,76 @@ class Forward_SAM3(ModelBase):
         logits = logits[sorted_ind]
         return masks, scores, logits
 
+    def get_sim_shapes(self, imgpath, xywh, inp_shapes, score_threshold=None):
+        '''
+        Args:
+            imgpath: 
+            xywh: 
+            inp_shapes: List[Dict] 
+            score_threshold: 
+
+        Returns:
+            sim_shapes: List[Dict]
+        '''
+        if len(inp_shapes) == 0:
+            return []
+        
+        x, y, w, h = xywh
+        scale = 1024/max(w,h)
+        state = self.get_feature(imgpath,xywh)
+        inp_shapes = [sp.shift_xy(-x, -y).scale(scale)  for sp in inp_shapes]
+        
+        # 从 inp_shapes 中提取唯一的 label 列表
+        label = list(set([sp.label for sp in inp_shapes]))
+        polygon = []
+        for lb in label:
+            self.reset_prompts(state)
+            prmt_xywh = []
+            for sp in inp_shapes:
+                if sp.label == lb:
+                    bbx = calc_xywh(sp.points)
+                    prmt_xywh.append(bbx)
+            res = self.predict_bbx(state, prmt_xywh)
+            for i, mask in enumerate(res['masks']):
+                if score_threshold is not None:
+                    if res['scores'][i] < score_threshold:
+                        continue
+                mask = mask.squeeze(0).cpu().numpy()
+                binary = (mask.astype(np.uint8)) * 255
+                contours, _ = cv2.findContours(binary, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+                if len(contours) != 0:
+                    for cn in contours:
+                        polygon.append(M_polygon(lb, cn.reshape(-1, 2), res['scores'][i]))
+        if len(label)>1:
+            unique_idx = []
+            used = set()
+            ioumat_poly = ShapeAnalysis.calc_iou_mat(polygon, polygon)
+            for i in range(len(polygon)):
+                if i in used:
+                    continue
+                dup = np.where(ioumat_poly[i] > self.iou_threshold)[0]
+                if len(dup) == 0:
+                    dup = np.array([i])
+                else:
+                    if i not in dup:
+                        dup = np.append(dup, i)
+                best = max(dup, key=lambda k: polygon[k].confidence)
+                unique_idx.append(best)
+                for d in dup:
+                    used.add(d)
+
+            filtered_polygons = [polygon[i] for i in unique_idx]
+        else:
+            filtered_polygons = polygon
+        oup = []
+
+        ioumat = ShapeAnalysis.calc_iou_mat(filtered_polygons, inp_shapes)
+        for i in range(len(filtered_polygons)):
+            if np.max(ioumat[i]) < self.iou_threshold:  # 默认 0.5
+                oup.append(
+                    filtered_polygons[i]
+                    .scale(1/scale)
+                    .shift_xy(x, y)
+                    .to_dict()
+                )
+        return oup
