@@ -1,31 +1,17 @@
-# SAM 后端调用
-# （1）模型加载
-# （2）根据前端返回的坐标，以及原图。获取切块图片，计算encoder结果 并返回npy文件
-try:
-    from typing import Self
-except ImportError:
-    from typing import TypeVar
-    Self = TypeVar("Self")
-import cv2
-import os, sys
-curdir = os.path.dirname(os.path.abspath(__file__))
-sys.path.append(curdir)
 from mpAI.common.utils.image_opt import MpImage
 from mpAI.forward.base.interface import ModelBase
-import base64
-import numpy as np
-from sklearn.metrics.pairwise import cosine_similarity
-from collections import defaultdict
 import torch
-import torch.nn.functional as F
 from mpAI.common import *
-from PIL import Image
 
+import sys
+sys.path.append(os.path.dirname(os.path.abspath(__file__)))
 from sam3.model_builder import build_sam3_image_model
 from sam3.model.sam3_image_processor import Sam3Processor
 from sam3.model.box_ops import box_xywh_to_cxcywh
 from sam3.visualization_utils import draw_box_on_image, normalize_bbox, plot_results
 from typing import List, Optional, Tuple, Union
+from PIL import Image
+
 
 def _prepare_backbone_features(backbone_out):
     """Prepare and flatten visual features (same as in MDETR_API model)."""
@@ -83,36 +69,28 @@ def transform_boxes(boxes, normalize=False, orig_hw=None):
     return boxes_transformed
 
 
-def calc_xywh(points):
-    if points is None or len(points) == 0:
-        return None
-    x_coords = [p[0] for p in points]
-    y_coords = [p[1] for p in points]
-    
-    min_x = min(x_coords)
-    max_x = max(x_coords)
-    min_y = min(y_coords)
-    max_y = max(y_coords)
-    
-    width = max_x - min_x
-    height = max_y - min_y
-    
-    return [min_x, min_y, width, height]
-
 class Forward_SAM3(ModelBase):
-    # TODO 1.模型路径及调试cfg
     def init(self):
-        sam3_checkpoint = self.path_dict['sam3.pt']
-        self.sam3 =  build_sam3_image_model(checkpoint_path=sam3_checkpoint,load_from_HF=False, enable_inst_interactivity=True)
-        self.processor = Sam3Processor(self.sam3)
+        self.device = 'cpu'
+        prop = torch.cuda.get_device_properties(0)
+        if prop.total_memory > 7*(1024**3):
+            self.device = 'cuda'
+        self.inpsz = 1008
+        self.sam3 = build_sam3_image_model(
+            device=self.device,
+            checkpoint_path=self.path_dict['sam3.pt'],
+            load_from_HF=False,
+            enable_inst_interactivity=False)
+        self.processor = Sam3Processor(
+            self.sam3, device=self.device, resolution=self.inpsz, confidence_threshold=0.3)
         self.iou_threshold = 0.5
-        
+
     def get_inp_img(self, image, xywh):
         '''
             可视化用, 懒得把图扔回qupath
         '''
         x, y, w, h = xywh
-        scale = 1024 / max(w, h)
+        scale = self.inpsz / max(w, h)
         with MpImage(image) as mpimg:
             img = mpimg.read_rect((x, y, x + w, y + h), scale=scale)
         return img       
@@ -135,7 +113,7 @@ class Forward_SAM3(ModelBase):
             }
         '''
         x, y, w, h = xywh
-        scale = 1024 / max(w, h)
+        scale = self.inpsz / max(w, h)
         with MpImage(image) as mpimg:
             img = mpimg.read_rect((x, y, x + w, y + h), scale=scale)   
         gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
@@ -152,7 +130,8 @@ class Forward_SAM3(ModelBase):
         norm_boxes_cxcywh = normalize_bbox(box_input_cxcywh, width, height).tolist()
         box_labels = [True] * len(box_input_xywh) #每个bbx都应该是正类，不能是背景类
         for box, label in zip(norm_boxes_cxcywh, box_labels):
-                inference_state = self.processor.add_geometric_prompt(state=state, box=box, label=label)
+                inference_state = self.processor.add_geometric_prompt(
+                    state=state, box=box, label=label)
         return  inference_state
     
     def reset_prompts(self, inference_state):
@@ -180,8 +159,7 @@ class Forward_SAM3(ModelBase):
             xywh = []
             for sp in inp_shapes:
                 if sp.label == lb:
-                    bbx = calc_xywh(sp.points)
-                    xywh.append(bbx)
+                    xywh.append(ltrb2xywh(*sp.bbx))
             res = self.predict_bbx(state, xywh)
             for i, mask in enumerate(res['masks']):
                 if score_threshold is not None:
@@ -263,13 +241,12 @@ class Forward_SAM3(ModelBase):
         logits = logits[sorted_ind]
         return masks, scores, logits
 
-    def get_sim_shapes(self, imgpath, xywh, inp_shapes, score_threshold=None):
+    def get_sim_shapes(self, imgpath, xywh, inp_shapes):
         '''
         Args:
             imgpath: 
             xywh: 
             inp_shapes: List[Dict] 
-            score_threshold: 
 
         Returns:
             sim_shapes: List[Dict]
@@ -278,35 +255,44 @@ class Forward_SAM3(ModelBase):
             return []
         
         x, y, w, h = xywh
-        scale = 1024/max(w,h)
-        state = self.get_feature(imgpath,xywh)
-        inp_shapes = [sp.shift_xy(-x, -y).scale(scale)  for sp in inp_shapes]
+        scale = self.inpsz/max(w,h)
+        with MpImage(imgpath) as mpimg:
+            img = mpimg.read_rect((x, y, x + w, y + h), scale=scale)
+        gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+        if gray.shape[0] != gray.shape[1]:
+            sz = max(gray.shape[:2])
+            tmp = np.zeros((sz, sz), 'u1')
+            tmp[:gray.shape[0], :gray.shape[1]] = gray
+            gray = tmp
+
+        state = self.processor.set_image(gray)
+        inp_shapes = [parse_shape(sp).shift_xy(-x, -y).scale(scale)  for sp in inp_shapes]
         
         # 从 inp_shapes 中提取唯一的 label 列表
         label = list(set([sp.label for sp in inp_shapes]))
         polygon = []
         for lb in label:
+            area_list = [sp.area for sp in inp_shapes if sp.label == lb]
+            area_thresh = np.min(area_list) * 0.3
             self.reset_prompts(state)
             prmt_xywh = []
             for sp in inp_shapes:
                 if sp.label == lb:
-                    bbx = calc_xywh(sp.points)
-                    prmt_xywh.append(bbx)
+                    prmt_xywh.append(ltrb2xywh(*sp.bbx))
             res = self.predict_bbx(state, prmt_xywh)
             for i, mask in enumerate(res['masks']):
-                if score_threshold is not None:
-                    if res['scores'][i] < score_threshold:
-                        continue
-                mask = mask.squeeze(0).cpu().numpy()
-                binary = (mask.astype(np.uint8)) * 255
-                contours, _ = cv2.findContours(binary, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-                if len(contours) != 0:
-                    for cn in contours:
-                        polygon.append(M_polygon(lb, cn.reshape(-1, 2), res['scores'][i]))
+                mask = np.uint8(mask.cpu().numpy()[0])
+                contours, _ = cv2.findContours(
+                    mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+                for cn in contours:
+                    sp = M_polygon(lb, cn, res['scores'][i].item())
+                    if sp.area > area_thresh:
+                        polygon.append(sp)
+
         if len(label)>1:
             unique_idx = []
             used = set()
-            ioumat_poly = ShapeAnalysis.calc_iou_mat(polygon, polygon)
+            ioumat_poly = ShapeAnalysis.calc_iou_mat(polygon, polygon, 'min')
             for i in range(len(polygon)):
                 if i in used:
                     continue
@@ -326,7 +312,7 @@ class Forward_SAM3(ModelBase):
             filtered_polygons = polygon
         oup = []
 
-        ioumat = ShapeAnalysis.calc_iou_mat(filtered_polygons, inp_shapes)
+        ioumat = ShapeAnalysis.calc_iou_mat(filtered_polygons, inp_shapes, 'min')
         for i in range(len(filtered_polygons)):
             if np.max(ioumat[i]) < self.iou_threshold:  # 默认 0.5
                 oup.append(
@@ -335,4 +321,59 @@ class Forward_SAM3(ModelBase):
                     .shift_xy(x, y)
                     .to_dict()
                 )
+
+        count = {}
+        for sp in oup:
+            count.setdefault(sp['label'], 0)
+            count[sp['label']] += 1
+        print(count, flush=True)
+        return oup
+    
+    
+    def get_shapes_with_text(self, imgpath, xywh, text_prompt, label):
+        '''
+        Args:
+            imgpath: 
+            xywh
+            prompt
+        Returns:
+            shapes: List[Dict]
+        '''
+        x, y, w, h = xywh
+        scale = self.inpsz/max(w,h)
+        with MpImage(imgpath) as mpimg:
+            img = mpimg.read_rect((x, y, x + w, y + h), scale=scale)
+        rgb = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
+        if rgb.shape[0] != rgb.shape[1]:
+            sz = max(rgb.shape[:2])
+            tmp = np.zeros((sz, sz, 3), dtype='u1')  
+            tmp[:rgb.shape[0], :rgb.shape[1], :] = rgb
+            rgb = tmp
+        pil_image = Image.fromarray(rgb)
+        state = self.processor.set_image(pil_image)
+        res = self.processor.set_text_prompt(state=state, prompt=text_prompt)
+        polygon = []
+        for i, mask in enumerate(res['masks']):
+            mask_np = mask.cpu().numpy()[0] # 浮点数
+            binary_mask = ((mask_np > 0.5) * 255).astype(np.uint8)
+            contours, _ = cv2.findContours(
+                binary_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+            for cn in contours:
+                sp = M_polygon(label, cn, res['scores'][i].item())
+                polygon.append(sp)
+                
+        oup = []
+        for i in range(len(polygon)):
+                oup.append(
+                    polygon[i]
+                    .scale(1/scale)
+                    .shift_xy(x, y)
+                    .to_dict()
+                )
+
+        count = {}
+        for sp in oup:
+            count.setdefault(sp['label'], 0)
+            count[sp['label']] += 1
+        print(count, flush=True)
         return oup

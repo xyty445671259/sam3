@@ -2,8 +2,6 @@ import os
 import sys
 from pathlib import Path
 
-os.environ["QT_QPA_PLATFORM"] = "offscreen"
-
 # ensure local src/ is importable when running as a script
 ROOT = Path(__file__).resolve().parent
 SRC_DIR = ROOT / "src"
@@ -241,89 +239,111 @@ def calc_xywh(points):
     
     return [min_x, min_y, width, height]
 
+
 def test_model(
     img_src,
     json_src,
-    thresh_hold=0.5,
-    score=0.5,
-    model_path="/home/xuanyu/palgo/SAM3",
-    ann_idx=None,
-    sample_n=None,
+    model_path,
+    crop_height=512,
     random_seed=42,
 ):
+    crop_width = crop_height * 2
 
-    # 设置随机种子，确保 ann_idx 和 sample_n 的随机选择可复现
     if random_seed is not None:
         random.seed(random_seed)
     
-    J=json_load(json_src)
+    shapes = []
+    for ann in AnnBase.from_json(json_src):
+        shapes.extend(ann.shapes)
+    shapes_bbx = np.array([sp.bbx for sp in shapes])
 
-    ann = AnnBase.from_json(J)
-    xywh=[]
-    if ann_idx is None:
-        ann_length = len(ann)
-        if ann_length == 0:
-            print(f"警告: JSON 中没有存储 shapes (ann_length={ann_length})")
+    if not shapes:
+        print('no shapes')
+        return
+
+    cc = ColorBGR()
+    while True:
+        sp_idx = np.random.randint(len(shapes))
+        l, t, r, b = shapes_bbx[sp_idx]
+        x, y = l - crop_width//2, t - crop_height//2
+        bbx_iou = bbx_list_iou_sparse(
+            [[x,y,x+crop_width,y+crop_height]], shapes_bbx, 'min')
+        within_idx = [r[1] for r in bbx_iou if r[2] == 1]
+        if len(within_idx) == 0:
+            print('no valid shapes')
             return
-        elif ann_length == 1:
-            # 长度为1时，直接取第一个
-            ann_idx = 0
-            shapes = ann[ann_idx].shapes
-        else:
-            # 长度大于1时，随机选择直到找到非空的 shapes
-            tried_indices = set()
-            while len(tried_indices) < ann_length:
-                ann_idx = random.randint(0, ann_length - 1)
-                if ann_idx in tried_indices:
-                    continue
-                tried_indices.add(ann_idx)
-                shapes = ann[ann_idx].shapes
-                if len(shapes) > 0:
-                    break
-            else:
-                ann_idx = 0
-                shapes = ann[ann_idx].shapes
-    else:
-        # 使用传入的 ann_idx
-        shapes = ann[ann_idx].shapes
-    
 
-    parents = next(iter(ann[ann_idx].parents.values()))[0]
-    if parents.shapeType == 'polygon':
-        xywh = calc_xywh(parents.points)
-    elif parents.shapeType == 'rectangle':
-        xywh = parents.xywh
-        
-    if sample_n is not None and len(shapes) > 0:
-        sample_n = min(sample_n, len(shapes))  # 确保不超过 shapes 数量
-        shapes = random.sample(shapes, sample_n)
-    with ModelLoaderKept.load(model_path) as model:
-        rect_img = model.get_inp_img(img_src,xywh) #这个只是为了可视化，没用
-        
-        model.set_confidence_threshold(thresh_hold) #这个默认是0.5, 这个0.5跟下面那个0.5不一样。  一个是推理之前筛选，一个是推理之后再筛选
-        
-        J_crop = move_shapes(shapes, xywh) #没用，只是为了可视化
+        idx_choose = np.random.choice(
+            within_idx, np.random.randint(1, min(10,len(within_idx))))
+        shapes_manul = [shapes[i].to_dict() for i in idx_choose]
+        xywh = [x, y, crop_width, crop_height]
+        with ModelLoaderKept.load(model_path) as model:
+            print('start')
+            start = time.perf_counter()
+            shapes_alg = model.get_sim_shapes(img_src,xywh,shapes_manul)
+            end = time.perf_counter()
+            print('用时： %s' %(end-start))
 
-        start = time.perf_counter()
-        res = model.get_sim_shapes(img_src,xywh,shapes,score)
-        end = time.perf_counter()
-        print('用时： %s' %(end-start))
-        check = global_shapes_to_cropped(res, xywh) #这一步不需要,只是为了可视化
-        combined = draw_gt_and_pred_on_image(rect_img, 
-                                        gt_shapes=J_crop, 
-                                        pred_shapes=check)
+            show_scale = get_reasonable_scale(M_rectangle('', xywh), 1000)
+            with MpImage(img_src) as mpimg:
+                bgr = mpimg.read_rect(xywh2ltrb(*xywh), show_scale)
 
-        plt.imshow(cv2.cvtColor(combined, cv2.COLOR_BGR2RGB))
-        plt.axis("off")
-        plt.show()
+            bgr_manul = bgr.copy()
+            for sp in shapes_manul:
+                parse_shape(sp).shift_xy(-x, -y).scale(show_scale).draw_on(
+                    bgr_manul, cc.get(sp['label'])[0], 4
+                )
 
+            bgr_alg = bgr.copy()
+            for sp in shapes_alg:
+                sp = parse_shape(sp).shift_xy(-x, -y).scale(show_scale)
+                sp.draw_on(bgr_alg, cc.get(sp.label)[0], 4)
+                l, t, r, b = sp.bbx
+                cv2.putText(bgr_alg, str(round(sp.confidence, 2)), ((l+r)//2,(t+b)//2),
+                            cv2.FONT_HERSHEY_PLAIN, 1.0, cc.get(sp.label)[0])
+
+            cvshow('manul', bgr_manul, 1)
+            cvshow('alg', bgr_alg)
+
+def test_text(img_src, json_src, model_path, promt, label, crop_height=512):
+        shapes = []
+        for ann in AnnBase.from_json(json_src):
+            shapes.extend(ann.shapes)
+        shapes_bbx = np.array([sp.bbx for sp in shapes])
+        crop_width = crop_height * 2
+        cc = ColorBGR()
+        while True:
+            sp_idx = np.random.randint(len(shapes))
+            l, t, r, b = shapes_bbx[sp_idx]
+            x, y = l - crop_width//2, t - crop_height//2
+
+            xywh = [x, y, crop_width, crop_height]
+            
+            with ModelLoaderKept.load(model_path) as model:
+                print('start')
+                start = time.perf_counter()
+                shapes_alg = model.get_shapes_with_text(img_src,xywh, promt, label)
+                end = time.perf_counter()
+                print('用时： %s' %(end-start))
+
+                show_scale = get_reasonable_scale(M_rectangle('', xywh), 1000)
+                with MpImage(img_src) as mpimg:
+                    bgr = mpimg.read_rect(xywh2ltrb(*xywh), show_scale)
+
+                bgr_alg = bgr.copy()
+                for sp in shapes_alg:
+                    parse_shape(sp).shift_xy(-x, -y).scale(show_scale).draw_on(
+                                        bgr_alg, cc.get(sp['label'])[0], 4
+                                    )
+
+                cvshow('alg', bgr_alg, 1)
 
 if __name__ == '__main__':
-    json_src = "/tmp/local/ai/2025-12-15/693faf77e4b0454d285eb1d9/66f079433f12e58f58066ba5.json"
+    model_src = os.path.dirname(os.path.abspath(__file__))
+    json_src = "/tmp/local/ai/2025-12-22/6948d89be4b0454db67cc896/66f079433f12e58f5806684e.json"
     J = json_load(json_src)
     img_src = J.get('imagePath') 
-    # xywh = next(iter(J["data"][0]["parents"].values()))[0]["bbx"] #这里的第一个0跟ann_idx应该一致
-    # xywh=[100,100,1024,1024]
-    # 如果需要指定 ann 索引或采样数量，传 ann_idx / sample_n；未指定则默认 ann[0]、全部 shape
-    res = test_model(img_src, json_src, 0.5, 0.5, sample_n=6)
-
+    promt = 'cells'
+    label = 'cell'
+    #test_model(img_src, json_src, model_path=model_src, crop_height=1024)
+    test_text(img_src, json_src,model_path=model_src,promt=promt,label=label)
